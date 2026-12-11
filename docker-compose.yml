@@ -1,0 +1,72 @@
+# Full local stack: PostgreSQL, a one-shot migration job, the API and the web app (nginx serves
+# the bundle and proxies /api). Secrets come from the shell or a root `.env` file (see
+# .env.docker.example); none are hard-coded. Open http://localhost:8080 once every service is healthy.
+# Demo data:      docker compose --profile seed run --rm seed          (needs DEMO_PASSWORD)
+# First admin:    docker compose run --rm api node dist/scripts/create-admin.js --email you@school.edu --name "Your Name"
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: edutrack
+      POSTGRES_USER: edutrack
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U edutrack -d edutrack"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  migrate:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+      target: build
+    command: ["npx", "prisma", "migrate", "deploy"]
+    environment:
+      DATABASE_URL: postgresql://edutrack:${POSTGRES_PASSWORD}@db:5432/edutrack
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgresql://edutrack:${POSTGRES_PASSWORD}@db:5432/edutrack
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+      # Plain-HTTP local demo; keep the default (true) behind HTTPS.
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      TRUST_PROXY: "1"
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+
+  seed:
+    profiles: ["seed"]
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    command: ["node", "dist/scripts/seed.js"]
+    environment:
+      DATABASE_URL: postgresql://edutrack:${POSTGRES_PASSWORD}@db:5432/edutrack
+      DEMO_PASSWORD: ${DEMO_PASSWORD:?Set DEMO_PASSWORD in .env to seed demo accounts}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+
+volumes:
+  pgdata:

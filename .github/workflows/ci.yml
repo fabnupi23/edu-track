@@ -1,0 +1,227 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SCARF_ANALYTICS: "false"
+
+jobs:
+  quality:
+    name: Lint, format, types & audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run prisma:generate
+      - run: npm run build:grading
+      - run: npm run lint
+      - run: npm run format:check
+      - run: npm run typecheck
+      - name: Dependency vulnerability audit
+        run: npm audit --audit-level=high
+
+  grading:
+    name: Grading engine tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Exact-arithmetic and property-based tests with coverage thresholds
+        run: npm run test:coverage -w packages/grading
+
+  api:
+    name: API tests (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [22, 24]
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: edutrack_test
+          POSTGRES_USER: edutrack
+          # Throwaway credential for an ephemeral CI container, not a secret.
+          POSTGRES_PASSWORD: ci-password
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U edutrack -d edutrack_test"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://edutrack:ci-password@localhost:5432/edutrack_test
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm run prisma:generate
+      - run: npm run build:grading
+      - name: Tests with coverage thresholds
+        run: npm run test:coverage -w apps/api
+      - name: Tests with request logging enabled
+        if: matrix.node == 24
+        env:
+          TEST_LOG_LEVEL: debug
+        run: npm run test -w apps/api > api-debug.log 2>&1 || (tail -50 api-debug.log; exit 1)
+      - run: npm run build -w apps/api
+
+  web:
+    name: Web tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build:grading
+      - name: Tests with coverage thresholds
+        run: npm run test:coverage -w apps/web
+      - run: npm run build -w apps/web
+
+  e2e:
+    name: End-to-end (Playwright)
+    runs-on: ubuntu-latest
+    needs: [grading, api, web]
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: edutrack_e2e
+          POSTGRES_USER: edutrack
+          POSTGRES_PASSWORD: ci-password
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U edutrack -d edutrack_e2e"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      E2E_DATABASE_URL: postgresql://edutrack:ci-password@localhost:5432/edutrack_e2e
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - name: Generate ephemeral secrets
+        run: |
+          SECRET=$(openssl rand -hex 32)
+          echo "::add-mask::$SECRET"
+          echo "E2E_JWT_SECRET=$SECRET" >> "$GITHUB_ENV"
+          DEMO=$(openssl rand -hex 12)
+          echo "::add-mask::$DEMO"
+          echo "DEMO_PASSWORD=$DEMO" >> "$GITHUB_ENV"
+      - run: npm ci
+      - run: npm run prisma:generate
+      - run: npm run build
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: playwright-report
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 7
+
+  docker:
+    name: Docker images & compose smoke test
+    runs-on: ubuntu-latest
+    needs: [quality, api, web]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Generate ephemeral secrets
+        run: |
+          for name in POSTGRES_PASSWORD JWT_SECRET DEMO_PASSWORD; do
+            SECRET=$(openssl rand -hex 32)
+            echo "::add-mask::$SECRET"
+            echo "$name=$SECRET" >> "$GITHUB_ENV"
+          done
+      - name: Build and start the stack
+        run: docker compose up -d --build
+      - name: Seed the demo school inside the API image
+        run: docker compose --profile seed run --rm seed
+      - name: Wait until the web container proxies the API
+        run: |
+          for i in $(seq 1 90); do
+            # 401 from an authenticated endpoint means nginx, the API and the database are up.
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/api/v1/auth/me || true)
+            [ "$code" = "401" ] && exit 0
+            sleep 2
+          done
+          docker compose ps
+          exit 1
+      - name: "Smoke test: sign in, invite and activate, grade, export, permissions through nginx"
+        run: |
+          set -eu
+          WEB=http://localhost:8080
+          API=$WEB/api/v1
+          JSON='Content-Type: application/json'
+          login() {
+            curl -fsS -c "$2" -X POST $API/auth/login -H "$JSON" \
+              -d "{\"email\":\"$1@edutrack.demo\",\"password\":\"$DEMO_PASSWORD\"}" | jq -r .accessToken
+          }
+          # The single-page app is served with its security headers.
+          curl -fsS -D headers.txt -o index.html $WEB/courses
+          grep -q '<div id="root">' index.html
+          grep -qi '^content-security-policy:' headers.txt
+          # Admin signs in: access token in the body, refresh token only in an httpOnly cookie.
+          ADMIN="Authorization: Bearer $(login admin admin.jar)"
+          grep -q '#HttpOnly_localhost.*edutrack_refresh' admin.jar
+          # No public sign-up: the admin creates an account and gets a one-time activation token.
+          ACTIVATION=$(curl -fsS -X POST $API/users -H "$ADMIN" -H "$JSON" \
+            -d '{"email":"ci.student@edutrack.demo","name":"CI Student","role":"STUDENT","studentCode":"U-CI"}' | jq -r .activation.token)
+          STUDENT=$(curl -fsS -X POST $API/auth/activate -H "$JSON" \
+            -d "{\"token\":\"$ACTIVATION\",\"password\":\"ci-smoke-passphrase-42\"}" | jq -r .accessToken)
+          # The token works once.
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST $API/auth/activate -H "$JSON" \
+            -d "{\"token\":\"$ACTIVATION\",\"password\":\"ci-smoke-passphrase-42\"}")" = "401"
+          # Students cannot reach administration endpoints.
+          test "$(curl -s -o /dev/null -w '%{http_code}' $API/users -H "Authorization: Bearer $STUDENT")" = "403"
+          # The teacher's open CS201 course: two cells to grade, then a stale write is refused.
+          TEACHER="Authorization: Bearer $(login carlos teacher.jar)"
+          COURSE=$(curl -fsS $API/dashboard -H "$TEACHER" | jq -r '.courses[] | select(.label == "CS201-A") | .courseId')
+          curl -fsS $API/dashboard -H "$TEACHER" | jq -e '.courses[] | select(.label == "CS201-A") | .ungraded == 2'
+          curl -fsS $API/courses/$COURSE/gradebook -H "$TEACHER" > book.json
+          CELL=$(jq -c '[.cells[] | select(.points != null)][0]' book.json)
+          ACTIVITY=$(echo "$CELL" | jq -r .activityId)
+          ENROLLMENT=$(echo "$CELL" | jq -r .enrollmentId)
+          STALE=$(( $(echo "$CELL" | jq -r .version) - 1 ))
+          code=$(curl -s -o conflict.json -w '%{http_code}' -X PUT $API/courses/$COURSE/gradebook -H "$TEACHER" -H "$JSON" \
+            -d "{\"reason\":\"CI\",\"changes\":[{\"activityId\":\"$ACTIVITY\",\"enrollmentId\":\"$ENROLLMENT\",\"points\":1,\"excused\":false,\"version\":$STALE}]}")
+          test "$code" = "409"
+          jq -e '.error.code == "version_conflict"' conflict.json
+          # The CSV export is served through nginx with a download name.
+          curl -fsS -D csv-headers.txt -o gradebook.csv $API/courses/$COURSE/gradebook.csv -H "$TEACHER"
+          grep -qi '^content-disposition: attachment; filename="gradebook-' csv-headers.txt
+          head -1 gradebook.csv | grep -q 'Student code'
+          # Neither application container runs as root.
+          test "$(docker compose exec -T api id -u)" != "0"
+          test "$(docker compose exec -T web id -u)" != "0"
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs
+      - name: Tear down
+        if: always()
+        run: docker compose down -v

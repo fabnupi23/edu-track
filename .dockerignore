@@ -1,0 +1,15 @@
+.git
+.github
+.local
+**/node_modules
+**/dist
+**/coverage
+apps/api/src/generated
+e2e
+test-results
+playwright-report
+docs
+scripts
+**/.env
+**/.env.*
+*.md

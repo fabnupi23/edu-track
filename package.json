@@ -1,0 +1,45 @@
+{
+  "name": "edu-track",
+  "version": "1.0.0",
+  "description": "Educational management platform: students, teachers, courses, weighted gradebooks with audited grade changes, progress tracking, role-based dashboards and academic reports. React + Express + PostgreSQL.",
+  "license": "MIT",
+  "author": "Fabián Núñez",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "workspaces": [
+    "packages/grading",
+    "apps/api",
+    "apps/web"
+  ],
+  "scripts": {
+    "build:grading": "npm run build -w packages/grading",
+    "dev:api": "npm run dev -w apps/api",
+    "dev:web": "npm run dev -w apps/web",
+    "prisma:generate": "npm run prisma:generate -w apps/api",
+    "build": "npm run build:grading && npm run build -w apps/api && npm run build -w apps/web",
+    "lint": "npm run lint -w packages/grading && npm run lint -w apps/api && npm run lint -w apps/web",
+    "typecheck": "npm run build:grading && npm run typecheck -w packages/grading && npm run typecheck -w apps/api && npm run typecheck -w apps/web && tsc -p e2e",
+    "test": "npm run test -w packages/grading && npm run test -w apps/api && npm run test -w apps/web",
+    "test:coverage": "npm run test:coverage -w packages/grading && npm run test:coverage -w apps/api && npm run test:coverage -w apps/web",
+    "test:e2e": "playwright test",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.2",
+    "dotenv": "^18.0.10",
+    "prettier": "^3.10.2"
+  },
+  "allowScripts": {
+    "@scarf/scarf": false,
+    "esbuild@0.28.2": true,
+    "@prisma/engines@7.10.1": true,
+    "prisma@7.10.1": true
+  },
+  "overrides": {
+    "effect": "^3.22.6"
+  }
+}
