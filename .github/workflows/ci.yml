@@ -201,8 +201,8 @@ jobs:
           test "$(curl -s -o /dev/null -w '%{http_code}' $API/users -H "Authorization: Bearer $STUDENT")" = "403"
           # The teacher's open CS201 course: two cells to grade, then a stale write is refused.
           TEACHER="Authorization: Bearer $(login carlos teacher.jar)"
-          COURSE=$(curl -fsS $API/dashboard -H "$TEACHER" | jq -r '.courses[] | select(.label == "CS201-A") | .courseId')
-          curl -fsS $API/dashboard -H "$TEACHER" | jq -e '.courses[] | select(.label == "CS201-A") | .ungraded == 2'
+          COURSE=$(curl -fsS $API/dashboard -H "$TEACHER" | jq -r '.courses[] | select(.label | startswith("CS201-A ")) | .courseId')
+          curl -fsS $API/dashboard -H "$TEACHER" | jq -e '.courses[] | select(.label | startswith("CS201-A ")) | .ungraded == 2'
           curl -fsS $API/courses/$COURSE/gradebook -H "$TEACHER" > book.json
           CELL=$(jq -c '[.cells[] | select(.points != null)][0]' book.json)
           ACTIVITY=$(echo "$CELL" | jq -r .activityId)
