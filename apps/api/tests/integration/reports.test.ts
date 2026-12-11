@@ -163,10 +163,17 @@ describe("gradebook CSV", () => {
     expect(lines[0]).toBe(
       '"Student code","Student","Status","Midterm exam (/50)","Homework 1 (/10)","Current %","Projected %","Scale (0-5)"',
     );
-    // Rows are sorted by the stored name; "=" sorts before letters.
+    // Rows are sorted by name, but where "=" sorts depends on the database collation
+    // (Windows vs glibc), so find each row by its student code.
+    const rows = lines.slice(1);
+    expect(rows).toHaveLength(2);
     // No grades yet: no current grade, but a projected 0 (all missing work scores zero).
-    expect(lines[1]).toBe('"S-BEN","\'=HYPERLINK(""http://x"",""Ben"")","ACTIVE",,,,0,');
-    expect(lines[2]).toBe('"S-ANA","Ana Student","ACTIVE",42.5,"EX",85,85,4.3');
+    expect(rows.find((l) => l.startsWith('"S-BEN"'))).toBe(
+      '"S-BEN","\'=HYPERLINK(""http://x"",""Ben"")","ACTIVE",,,,0,',
+    );
+    expect(rows.find((l) => l.startsWith('"S-ANA"'))).toBe(
+      '"S-ANA","Ana Student","ACTIVE",42.5,"EX",85,85,4.3',
+    );
     expect(res.text.startsWith("\uFEFF")).toBe(true);
   });
 
